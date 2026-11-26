@@ -1,0 +1,483 @@
+[B][SIZE="5"]Autopsy of a dead anti-cheat: 15 classic VAC modules rebuilt bit-for-bit in C++20[/SIZE][/B]
+
+Hey everyone, back with another writeup that two and a half people will actually read. When the Steam client finally moved to x64, Valve practically buried their classic 32-bit VAC. Out of the old zoo, only a single lonely HWID module occasionally spins inside the external 32-bit [FONT="Courier New"]steamservice[/FONT], while the main pack of combat scanners went straight to the graveyard. Suffering from a wrecked sleep schedule, I decided to practice some digital necrophilia, dig up this corpse, and rewrite the whole thing from scratch in C++20. Specifically, I wanted every rebuilt module to produce the exact same 4232-byte report on the same inputs as Valve's original DLLs. Bit for bit, including all of their bugs and uninitialized stack garbage.
+
+On the operating table we have 15 scanner modules and the host [FONT="Courier New"]steamservice.dll[/FONT] itself (CRC [FONT="Courier New"]7ebac2a4[/FONT]). Let's see how this thing lived and why it finally died.
+
+[IMG]https://i.imgur.com/BFvRPPL.jpeg[/IMG]
+
+[B][SIZE="4"]Part 1: Who pulls the strings (steamservice.dll)[/SIZE][/B]
+
+By themselves, VAC modules are dumb stateless DLLs. A packet arrives from the server, the scanner runs, spits out 4 kilobytes of report data, and forgets everything. So it makes sense to start digging inside the host [FONT="Courier New"]steamservice.dll[/FONT], which receives, verifies, and maps these modules in memory.
+
+Following an old Valve tradition, the developers left assert strings with source file paths right inside [FONT="Courier New"]steamservice.dll[/FONT], and older macOS builds even kept part of the symbols intact. No guesswork needed. The module manager lived in [FONT="Courier New"]SteamServiceClient/servicemodulemanagerbase.cpp[/FONT] and [FONT="Courier New"]servicemodulemanagerasync.cpp[/FONT], while [FONT="Courier New"]common/vacprocessmonitor.cpp[/FONT] watched over running processes.
+
+A request inside the service goes through five steps:
+
+[LIST=1]
+[*]The Steam client sends an IPC request to [FONT="Courier New"]CServiceEngine::RunInterface[/FONT] (interface ID [FONT="Courier New"]2[/FONT]), which drops the call into a single-threaded work queue via [FONT="Courier New"]CClientModuleManagerAsync::CallFunctionAsync[/FONT].
+[*]The worker thread picks up the job in [FONT="Courier New"]CWorkItemFunctionCall::ThreadProcess[/FONT] and, unless [FONT="Courier New"]MF_LEGACY_COMPATIBLE[/FONT] ([FONT="Courier New"]8[/FONT]) is set, forwards it to [FONT="Courier New"]CallFunctionAsyncInternal[/FONT].
+[*][FONT="Courier New"]LoadDynamicModule[/FONT] checks the image [FONT="Courier New"]CRC32[/FONT] and verifies the cryptographic signature through [FONT="Courier New"]VerifyValveSignature[/FONT].
+[*]If the [FONT="Courier New"]MF_HIDDEN_MODULE[/FONT] ([FONT="Courier New"]2[/FONT]) flag is passed, the module is manually mapped into memory via [FONT="Courier New"]LoadModuleHiddenInternal[/FONT]. Otherwise the DLL is dumped to a temporary file on disk and loaded through a normal [FONT="Courier New"]LoadLibrary[/FONT].
+[*]The service resolves the [FONT="Courier New"]_runfunc@20[/FONT] export, calls it inside an SEH block ([FONT="Courier New"]__try / __except[/FONT]), and returns either 4232 bytes of encrypted report or an 88-byte [FONT="Courier New"]ExceptionResponse_t[/FONT] crash report with status [FONT="Courier New"]16[/FONT] ([FONT="Courier New"]k_ECallResultException[/FONT]).
+[/LIST]
+
+[B][SIZE="3"]Signing over the DOS stub[/SIZE][/B]
+
+First, [FONT="Courier New"]LoadDynamicModule[/FONT] checks the incoming DLL's [FONT="Courier New"]CRC32[/FONT] and calls [FONT="Courier New"]VerifyValveSignature[/FONT]. Normal people put digital signatures into the standard PE [FONT="Courier New"]IMAGE_DIRECTORY_ENTRY_SECURITY[/FONT] directory. Valve decided not to bother with Windows Authenticode parsing and slapped their own 144-byte header right on top of the standard DOS stub ("This program cannot be run in DOS mode"), immediately after [FONT="Courier New"]IMAGE_DOS_HEADER[/FONT] at offset [FONT="Courier New"]0x40[/FONT]:
+
+[CODE]
+// service/src/signature/valvesignature.cpp
+// @note / sapdragon: the signature block sits in the dos stub, right after the dos header
+struct ValveSignatureHeader_t
+{
+	uint32_t m_unMagic;           // +0x40: 'VLV' (0x564C56)
+	uint32_t m_unVersion;         // +0x44: 1
+	uint32_t m_cubSigned;         // +0x48: signed image size
+	uint32_t m_unReserved;        // +0x4C: 0x65667652 ('Rvfe', ignored by verification)
+	uint8_t m_rgubSignature[128]; // +0x50..+0xCF: RSA-1024 signature
+};
+static_assert( sizeof( ValveSignatureHeader_t ) == 0x90 );
+[/CODE]
+
+The check itself is dead simple. In memory, the service zeroes out those 128 signature bytes, the PE [FONT="Courier New"]CheckSum[/FONT] field, and the security directory, hashes the image with [FONT="Courier New"]SHA-1[/FONT], and verifies the PKCS#1 signature against a hardcoded RSA-1024 public key ([FONT="Courier New"]e = 17[/FONT]). The key table in the service has room for two slots, but the first slot is empty, so there is only one real key and all 15 of our modules are signed with it.
+
+[IMG]https://i.imgur.com/QKke6nR.png[/IMG]
+
+[B][SIZE="3"]Textbook Manual Map and crash reports[/SIZE][/B]
+
+Next, the DLL has to be loaded. Without [FONT="Courier New"]MF_HIDDEN_MODULE[/FONT] ([FONT="Courier New"]2[/FONT]), the service just writes the file to a temp folder and calls [FONT="Courier New"]LoadLibrary[/FONT]. When the flag is set, [FONT="Courier New"]LoadModuleHiddenInternal[/FONT] takes over:
+
+[CODE]
+// service/src/image_loader/win32imageloader.hpp
+struct CWin32ModuleLoader
+{
+	BOOL m_bModuleLoaded;
+	void *m_pBaseAddress;
+	PIMAGE_NT_HEADERS32 m_pNTHeaders;
+	uint32_t m_uiImportedModulesCount;
+	HMODULE *m_ppImportedModules;
+};
+static_assert( sizeof( CWin32ModuleLoader ) == 0x14, "the original allocates exactly this much" );
+[/CODE]
+
+Nothing fancy here, just a textbook manual mapper. It allocates a buffer of [FONT="Courier New"]SizeOfImage[/FONT] bytes, copies sections, fixes relocations, resolves imports, applies page protections, and walks the export table by hand to find [FONT="Courier New"]_runfunc@20[/FONT] so the module stays out of [FONT="Courier New"]PEB->Ldr[/FONT]. Every module has [FONT="Courier New"]AddressOfEntryPoint = 0[/FONT] in its PE header, so [FONT="Courier New"]DllMain[/FONT] is never called. Once loaded, the module sits in the manager's cache and only gets unloaded after 30 minutes ([FONT="Courier New"]1800[/FONT] seconds) of complete inactivity.
+
+What happens when a module crashes is much funnier. The call to [FONT="Courier New"]_runfunc@20[/FONT] is wrapped in [FONT="Courier New"]__try / __except[/FONT]. If a scanner dereferences a bad pointer and triggers an Access Violation, the service doesn't die. Instead, it writes an 88-byte ([FONT="Courier New"]0x58[/FONT]) [FONT="Courier New"]ExceptionResponse_t[/FONT] structure straight into the output buffer:
+
+[CODE]
+// service/src/module_manager/servicemodulemanagerbase.hpp
+struct ExceptionResponse_t
+{
+	PfnServiceFunction_t m_pServiceFunction; // +0x00: _runfunc@20 address
+	uint32_t m_unReserved;                   // +0x04: 0
+	EXCEPTION_RECORD32 m_Record;             // +0x08: 80-byte EXCEPTION_RECORD
+};
+static_assert( sizeof( ExceptionResponse_t ) == 0x58 );
+[/CODE]
+
+Because of this, the output buffer in the service must be at least 88 bytes. The call status changes to [FONT="Courier New"]16[/FONT] ([FONT="Courier New"]k_ECallResultException[/FONT]), and right inside [FONT="Courier New"]PollResponseAsync[/FONT] we meet the first gift from Valve's programmers. If the caller's output buffer is too small for a normal report, the function properly returns [FONT="Courier New"]OutputTooSmall[/FONT] ([FONT="Courier New"]5[/FONT]). But if the 88-byte crash report doesn't fit, it returns [FONT="Courier New"]OutputTooLarge[/FONT] ([FONT="Courier New"]15[/FONT]). Wrong enum constant, happens to the best of us.
+
+[IMG]https://i.imgur.com/vQqKHx0.png[/IMG]
+
+There is also a weird branch behind flag [FONT="Courier New"]8[/FONT] ([FONT="Courier New"]MF_LEGACY_COMPATIBLE[/FONT]). In that mode the service skips signature verification and doesn't load the module into its own process at all. It dumps [FONT="Courier New"]legacycompat/servicecall_<crc>.dll[/FONT] and [FONT="Courier New"].in[/FONT] to disk, spawns an external [FONT="Courier New"]legacycompat/steamservice.exe /runfunc ...[/FONT], waits 20 seconds, and reads back [FONT="Courier New"].out[/FONT].
+
+[B][SIZE="4"]Part 2: Dissecting a module and building the SDK[/SIZE][/B]
+
+Now let's look inside a typical module DLL. When you open the first binary in IDA, it looks like a ton of code. Open a second and a third, and you realize 70% of the functions are copy-pasted across all of them. None of the modules link the standard CRT, their static import table from [FONT="Courier New"]kernel32.dll[/FONT] is almost empty, and the only export is [FONT="Courier New"]_runfunc@20[/FONT].
+
+I pulled all of that shared scaffolding into [FONT="Courier New"]sdk/src[/FONT]:
+
+[LIST]
+[*][FONT="Courier New"]core/[/FONT] holds the [FONT="Courier New"]_runfunc@20[/FONT] entry point, the [FONT="Courier New"].vacini[/FONT] section, [FONT="Courier New"]RunDispatcher[/FONT], the guard-page sandbox around the report buffer, and [FONT="Courier New"]SealResponse[/FONT].
+[*][FONT="Courier New"]bootstrap/[/FONT] handles [FONT="Courier New"]BootstrapMain[/FONT], decrypting the [FONT="Courier New"]g_EncryptedBlob[/FONT] import array ([FONT="Courier New"]0xFC0[/FONT] bytes), resolving 172 functions into [FONT="Courier New"]s_Imports[/FONT], and populating [FONT="Courier New"]ModuleSession_t[/FONT].
+[*][FONT="Courier New"]crypto/[/FONT] implements the 16-round ICE block cipher, a custom [FONT="Courier New"]Bignum_t[/FONT], raw unpadded RSA-512, a Park-Miller PRNG, [FONT="Courier New"]CRC32[/FONT], [FONT="Courier New"]MD5[/FONT], and the polynomial hash [FONT="Courier New"]Hash488781ED[/FONT].
+[*][FONT="Courier New"]nt/[/FONT], [FONT="Courier New"]pe/[/FONT], [FONT="Courier New"]process/[/FONT], [FONT="Courier New"]file/[/FONT], [FONT="Courier New"]compress/[/FONT], and [FONT="Courier New"]verify/[/FONT] provide helpers for reading [FONT="Courier New"]PEB32[/FONT]/[FONT="Courier New"]PEB64[/FONT], streaming relocation-stripped MD5 hashes of PE images, opening files by NTFS File ID, embedded [FONT="Courier New"]LZ4[/FONT], and WinTrust signature checks.
+[/LIST]
+
+Even on the basic path from [FONT="Courier New"]_runfunc@20[/FONT] to the worker, Valve's signature quirks show up right away.
+
+[B][SIZE="3"]1. The .vacini CRT replacement and running initializers twice[/SIZE][/B]
+
+With the CRT stripped and [FONT="Courier New"]DllMain[/FONT] disabled, something still has to register the scanner functions at startup. Each module puts function pointers into a custom [FONT="Courier New"].vacini[/FONT] section. Those initializers link a worker's [FONT="Courier New"]Module_t[/FONT] node into the global singly linked list [FONT="Courier New"]g_pModuleListHead[/FONT]:
+
+[CODE]
+// sdk/src/core/module.hpp
+struct Module_t
+{
+	Module_t *m_pNext;       // +0x00
+	u32 m_unId;              // +0x04: worker ID
+	u32 m_unVersion;         // +0x08: version (always 1)
+	PfnWorker_t m_pfnWorker; // +0x0C: scanner function pointer
+	u8 m_rgubIceKey[36];     // +0x10: ICE key (only the first 8 bytes are used)
+};
+VAC_LAYOUT_SIZE( Module_t, 0x34 );
+[/CODE]
+
+At the start of [FONT="Courier New"]_runfunc@20[/FONT], [FONT="Courier New"]CallInitializers()[/FONT] walks [FONT="Courier New"].vacini[/FONT]. Then it checks [FONT="Courier New"]nMode[/FONT], returning [FONT="Courier New"]3[/FONT] ([FONT="Courier New"]NoDispatch[/FONT]) if the caller passed anything other than [FONT="Courier New"]4[/FONT]. And right after the dispatcher finishes, we get this gem:
+
+[CODE]
+// sdk/src/core/entry.cpp
+// @note / sapdragon: non-zero from the start, so the initializers always run again after dispatch
+constinit u32 s_bRunInitializersAgain = 0xFFFFFFFFu;
+// ...
+	if ( s_bRunInitializersAgain )
+		CallInitializers();
+[/CODE]
+
+Someone created a flag named [FONT="Courier New"]s_bRunInitializersAgain[/FONT], initialized it to [FONT="Courier New"]0xFFFFFFFF[/FONT], and forgot to write the code that clears it. As a result, every single call to [FONT="Courier New"]_runfunc@20[/FONT] runs all initializers before the scan, and then pointlessly runs them a second time right before returning.
+
+[B][SIZE="3"]2. Packets, ICE, and the PAGE_NOACCESS sandwich[/SIZE][/B]
+
+The input and output packet layouts are fixed across every module:
+
+[CODE]
+// sdk/src/core/packets.hpp
+struct VacInputPacket_t
+{
+	u32 m_unModuleId;                                // +0x00: worker ID
+	u32 m_unVersion;                                 // +0x04: version (1)
+	u32 m_unConfigCrc32;                             // +0x08: CRC32 of decrypted config
+	u32 m_unSessionId;                               // +0x0C: session echo token
+	u8 m_rgubEncryptedConfig[k_cubEncryptedConfig];  // +0x10..+0xAF: 160 bytes under 64-bit ICE
+};
+VAC_LAYOUT_SIZE( VacInputPacket_t, 0xB0 );
+
+struct VacReportHeader_t
+{
+	u32 m_unSessionId;                               // +0x00: overwritten by dispatcher after worker
+	u32 m_unWorkerResult;                            // +0x04: m_pfnWorker return code
+	u32 m_unReserved;                                // +0x08: 0
+};
+VAC_LAYOUT_SIZE( VacReportHeader_t, 0x0C );
+
+struct VacOutputPacket_t
+{
+	u8 m_rgubEncryptedReport[k_cubReport];           // +0x0000..+0x0FFF: 4096-byte report under session ICE
+	u32 m_cubRsaPayload;                             // +0x1000: 0x40
+	u32 m_unRsaStatus;                               // +0x1004: 0 on RSA success
+	u8 m_rgubRsaSessionKey[0x80];                    // +0x1008..+0x1087: SessionKey_t under RSA-512
+};
+VAC_LAYOUT_SIZE( VacOutputPacket_t, 0x1088 );
+[/CODE]
+
+[FONT="Courier New"]RunDispatcher[/FONT] looks up the requested [FONT="Courier New"]Module_t[/FONT] by ID (with the loop condition written so that if it ever hits an empty node with [FONT="Courier New"]m_pfnWorker == nullptr[/FONT], it stops there and happily tries to call a null pointer), decrypts the 160-byte config with ICE (Valve's favorite block cipher since the Source engine days), and verifies [FONT="Courier New"]CRC32[/FONT].
+
+What happens next shows how much Valve trusted their own scanner code. Instead of allocating a normal heap buffer for the report, the dispatcher reserves a region with [FONT="Courier New"]PAGE_NOACCESS[/FONT] via [FONT="Courier New"]VirtualAlloc[/FONT], and only marks the inner two pages [FONT="Courier New"]PAGE_READWRITE[/FONT], leaving a dead guard page on each side:
+
+[CODE]
+// sdk/src/core/dispatcher.cpp
+	const u32 cubSandbox = s_cubPage * ( ( s_cubPage + sizeof( VacOutputPacket_t ) - 1 ) / s_cubPage + 2 );
+	u8 *pubSandbox = static_cast<u8 *>( VirtualAlloc( nullptr, cubSandbox, MEM_COMMIT | MEM_RESERVE,
+	                                                  util::MapProtectionFlags( util::EProtectMode::NoAccess ) ) );
+// ...
+	u8 *pubReport = pubSandbox + s_cubPage;
+	if ( VirtualProtect( pubReport, cubSandbox - 2 * s_cubPage,
+	                     util::MapProtectionFlags( util::EProtectMode::ReadWrite ), &unOldProtect ) )
+[/CODE]
+
+If a worker messes up an index while writing its report and runs past the two working pages (8 KB for [FONT="Courier New"]VacOutputPacket_t[/FONT]), it doesn't corrupt the service heap. It slams straight into [FONT="Courier New"]PAGE_NOACCESS[/FONT] and flies into the SEH handler with a crash report.
+
+[IMG]https://i.imgur.com/gcTXUbt.jpeg[/IMG]
+
+[B][SIZE="3"]3. The identical 172-import blob in every module (BootstrapMain)[/SIZE][/B]
+
+To keep analysts from seeing which WinAPI functions a scanner uses just by looking at the PE header, the static import table in each module is nearly empty. The real import list is hidden inside [FONT="Courier New"].rdata[/FONT] as a 4032-byte ([FONT="Courier New"]0xFC0[/FONT]) array called [FONT="Courier New"]g_EncryptedBlob[/FONT]. When a worker starts, it calls [FONT="Courier New"]BootstrapMain(&input)[/FONT], which decrypts this blob with ICE using the first 8 bytes of the decrypted input config as the key.
+
+Sounds clever at first. Without a captured network packet containing the input parameters, you can't even read the import strings statically. Except once I decrypted these blobs across all modules, it turned out Valve never changed their contents! Every single module carries the exact same byte-for-byte list of 172 functions across 12 system DLLs ([FONT="Courier New"]kernel32[/FONT], [FONT="Courier New"]ntdll[/FONT], [FONT="Courier New"]advapi32[/FONT], [FONT="Courier New"]setupapi[/FONT], [FONT="Courier New"]wintrust[/FONT], and so on). In the SDK, this blob is built at compile time via [FONT="Courier New"]consteval BuildBlobImage()[/FONT]:
+
+[CODE]
+// sdk/src/bootstrap/blob.hpp
+inline constexpr ImportName_t k_rgImportNames[] = {
+#define VAC_IMPORT( szLibrary, ReturnType, Name, Args ) { szLibrary, #Name },
+#include "bootstrap/imports.inl"
+#undef VAC_IMPORT
+};
+static_assert( ARRAYSIZE( k_rgImportNames ) == 172 );
+[/CODE]
+
+Even if the [FONT="Courier New"]cpuid[/FONT] module only needs a single function ([FONT="Courier New"]SetThreadAffinityMask[/FONT]), [FONT="Courier New"]BootstrapMain[/FONT] still loads all 12 libraries and resolves all 172 pointers into [FONT="Courier New"]s_Imports[/FONT] on every run.
+
+[B][SIZE="3"]4. Sealing the response (SealResponse) and textbook RSA without padding[/SIZE][/B]
+
+Once the worker finishes, [FONT="Courier New"]SealResponse[/FONT] packs the result for the server:
+
+[LIST=1]
+[*]It seeds a simple Park-Miller PRNG ([FONT="Courier New"]ParkMiller_t[/FONT]) using [FONT="Courier New"]__rdtsc()[/FONT].
+[*]It generates a random 8-byte ICE session key and fills [FONT="Courier New"]SessionKey_t[/FONT], which also records the actual number of bytes written ([FONT="Courier New"]*pcubOutput[/FONT]).
+[*]Any unused tail of the 4096-byte report buffer is filled with PRNG garbage so the packet size stays constant.
+[*]The 28-byte [FONT="Courier New"]SessionKey_t[/FONT] structure is encrypted with an RSA-512 public key ([FONT="Courier New"]k_rgubRsaPublicKey[/FONT]), and the 4096-byte report is encrypted with the session ICE key. The RSA implementation here is straight out of a high-school textbook: no PKCS#1 or OAEP padding at all, just custom [FONT="Courier New"]Bignum_t[/FONT] computing raw [FONT="Courier New"]m^e mod n[/FONT]. The final output packet is always [FONT="Courier New"]0x1088[/FONT] (4232) bytes.
+[/LIST]
+
+[B][SIZE="4"]Part 3: Map of all 15 modules[/SIZE][/B]
+
+Before diving into the funniest workers, here is the full excavated collection. Some modules had paired rebuilds with rotated keys, and [FONT="Courier New"]image_scan[/FONT] and [FONT="Courier New"]image_scan_threads[/FONT] are literally compiled from the exact same source (their [FONT="Courier New"].text[/FONT] sections match byte for byte apart from build timestamps), with one calling the first worker and the other calling the second.
+
+[LIST]
+[*][B][FONT="Courier New"]boot_config[/FONT][/B] (CRC: [FONT="Courier New"]2909d63a[/FONT] | ID: [FONT="Courier New"]0x06A79A9E[/FONT]): Reads the [FONT="Courier New"]HKLM\BCD00000000\Objects[/FONT] registry hive: bootloader, kernel, and HAL paths, [FONT="Courier New"]testsigning[/FONT] and [FONT="Courier New"]nointegritychecks[/FONT] flags, NX policy, plus NTFS File ID and volume serial.
+[*][B][FONT="Courier New"]cpuid[/FONT][/B] (CRC: [FONT="Courier New"]f418b1dc[/FONT] | ID: [FONT="Courier New"]0x023429C3[/FONT]): Pins the thread to CPU 0 and dumps [FONT="Courier New"]CPUID[/FONT] leaves from [FONT="Courier New"]0x0[/FONT], [FONT="Courier New"]0x40000000[/FONT] (hypervisor leaf checked before extended leaves), and [FONT="Courier New"]0x80000000[/FONT], up to 169 records.
+[*][B][FONT="Courier New"]devices[/FONT][/B] (CRC: [FONT="Courier New"]40e4df95[/FONT] | ID: [FONT="Courier New"]0x05EC50DC[/FONT]): Enumerates active PCI and USB devices via SetupAPI, up to 508 [FONT="Courier New"]VendorID / DeviceID / Class[/FONT] triples.
+[*][B][FONT="Courier New"]driver_inventory[/FONT][/B] (CRC: [FONT="Courier New"]2023d8c3[/FONT] | ID: [FONT="Courier New"]0x06ACD913[/FONT], [FONT="Courier New"]0x06C2B5BB[/FONT]): Two workers: the first cross-checks active driver services ([FONT="Courier New"]EnumServicesStatusW[/FONT]) against the [FONT="Courier New"]\Driver[/FONT] kernel object directory; the second computes relocation-normalized MD5 hashes of driver files on disk (up to 203 files).
+[*][B][FONT="Courier New"]image_scan[/FONT][/B] (CRC: [FONT="Courier New"]33211402[/FONT] | ID: [FONT="Courier New"]0x0CDA6778[/FONT], [FONT="Courier New"]0x09D3248C[/FONT]): Two workers: PE scanner on disk and in memory (headers, relocation-stripped section MD5s, icons, PDB path, WinTrust certificates, streaming pattern scan) + dump of up to 253 process threads and their start addresses.
+[*][B][FONT="Courier New"]image_scan_threads[/FONT][/B] (CRC: [FONT="Courier New"]74aa703a[/FONT] | ID: [FONT="Courier New"]0x05A52008[/FONT], [FONT="Courier New"]0x0122C7DA[/FONT]): Exact same [FONT="Courier New"].text[/FONT] as [FONT="Courier New"]image_scan[/FONT], just built with different keys and worker IDs.
+[*][B][FONT="Courier New"]payload_executor[/FONT][/B] (CRC: [FONT="Courier New"]60e41c53[/FONT] | ID: [FONT="Courier New"]0x0236ED5F[/FONT]): Allocates memory, RSA-unpacks a blob, sets [FONT="Courier New"]PAGE_EXECUTE_READWRITE[/FONT], and calls a function at an offset.
+[*][B][FONT="Courier New"]process_file_identity[/FONT][/B] (CRC: [FONT="Courier New"]a8848995[/FONT], [FONT="Courier New"]42878040[/FONT] | ID: [FONT="Courier New"]0x0B2D8276[/FONT], [FONT="Courier New"]0x0CA11165[/FONT], [FONT="Courier New"]0x013B4330[/FONT], [I](and [FONT="Courier New"]0x0E5CD15B[/FONT], [FONT="Courier New"]0x05CEDF74[/FONT], [FONT="Courier New"]0x0FF6FF81[/FONT])[/I]): Three workers: process dossier (SID, PEB32/64, cmdline, hashes), NTFS File ID chain for all ancestor folders, and a directory inventory of up to 200 files.
+[*][B][FONT="Courier New"]process_memory_map[/FONT][/B] (CRC: [FONT="Courier New"]8d88e017[/FONT], [FONT="Courier New"]78a6ef0f[/FONT] | ID: [FONT="Courier New"]0x06E048F4[/FONT], [FONT="Courier New"]0x0DB55D3C[/FONT]): Walks [FONT="Courier New"]PEB->Ldr[/FONT] and process memory regions, folds pages, computes normalized MD5 for up to 32 PE images, and compresses the report tail with LZ4.
+[*][B][FONT="Courier New"]service_lookup[/FONT][/B] (CRC: [FONT="Courier New"]87f12249[/FONT] | ID: [FONT="Courier New"]0x0FA94991[/FONT]): Looks up a specific driver by service name hash, expands [FONT="Courier New"]sysnative[/FONT], and grabs service config and NTFS File ID.
+[*][B][FONT="Courier New"]shared_section[/FONT][/B] (CRC: [FONT="Courier New"]2794a04[/FONT], [FONT="Courier New"]9b85c913[/FONT] | ID: [FONT="Courier New"]0x0E3481C0[/FONT], [FONT="Courier New"]0x06781BC4[/FONT]): Hunts for shared memory sections matching a GUID pattern via [FONT="Courier New"]OpenFileMappingW[/FONT] and recursive NT [FONT="Courier New"]\[/FONT] object directory traversal, reading 4072 bytes from offset 24.
+[*][B][FONT="Courier New"]system_handles[/FONT][/B] (CRC: [FONT="Courier New"]1da8fb5c[/FONT], [FONT="Courier New"]9f73e639[/FONT] | ID: [FONT="Courier New"]0x002F6DC7[/FONT], [FONT="Courier New"]0x0929BC41[/FONT]): Process snapshot, 64-bit handle type bitmasks per PID, and hidden process brute-force stepping down by 4 via [FONT="Courier New"]OpenProcess[/FONT].
+[*][B][FONT="Courier New"]system_info[/FONT][/B] (CRC: [FONT="Courier New"]a07ed54b[/FONT] | ID: [FONT="Courier New"]0x0F8083A0[/FONT], [FONT="Courier New"]0x0C2232C2[/FONT]): Two nodes pointing to one worker: OS summary, [FONT="Courier New"]KUSER_SHARED_DATA[/FONT] timers, volumes, and parsing on-disk [FONT="Courier New"]ntdll.dll[/FONT] to extract 4 raw syscall numbers (SSNs).
+[*][B][FONT="Courier New"]target_handles[/FONT][/B] (CRC: [FONT="Courier New"]762110ce[/FONT] | ID: [FONT="Courier New"]0x08A9324E[/FONT]): Jumps from 32-bit WoW64 into x64 via Heaven's Gate ([FONT="Courier New"]0x33[/FONT]) and uses direct syscalls to find external processes holding an open handle to the game.
+[*][B][FONT="Courier New"]timing_check[/FONT][/B] (CRC: [FONT="Courier New"]de9615cb[/FONT] | ID: [FONT="Courier New"]0x0D8C40E1[/FONT]): Ancient module without [FONT="Courier New"]BootstrapMain[/FONT]: samples [FONT="Courier New"]KUSER_SHARED_DATA[/FONT] ticks around a call to a self-modifying stub in [FONT="Courier New"].data[/FONT].
+[/LIST]
+
+We can skip the routine stuff like USB device polling or BCD registry reads and focus on the five most interesting mechanics.
+
+[B][SIZE="4"]Part 4: Five interesting mechanics inside the scanners[/SIZE][/B]
+
+[B][SIZE="3"]1. The system_info and target_handles duo: jumping through Heaven's Gate (0x33)[/SIZE][/B]
+
+When I opened [FONT="Courier New"]target_handles[/FONT] ([FONT="Courier New"]762110ce[/FONT]), its purpose was obvious: find every process on the system holding an open handle to the game process. But the anti-cheat runs inside a 32-bit process under WoW64. If you simply call [FONT="Courier New"]NtQuerySystemInformation[/FONT] from 32-bit [FONT="Courier New"]ntdll.dll[/FONT], first, any basic usermode hook will catch you, and second, the 32-bit [FONT="Courier New"]SYSTEM_HANDLE_TABLE_ENTRY_INFO[/FONT] structure truncates 64-bit kernel object addresses.
+
+That is where the puzzle clicked together with another module, [FONT="Courier New"]system_info[/FONT] ([FONT="Courier New"]a07ed54b[/FONT]). Watch the sleight of hand: first, [FONT="Courier New"]system_info[/FONT] reads a clean copy of [FONT="Courier New"]ntdll.dll[/FONT] from disk, parses its export table, and scrapes the raw syscall numbers (SSNs) out of the prologues of four functions ([FONT="Courier New"]NtReadVirtualMemory[/FONT], [FONT="Courier New"]NtQueryVirtualMemory[/FONT], [FONT="Courier New"]NtOpenProcess[/FONT], [FONT="Courier New"]NtQuerySystemInformation[/FONT]). The server collects that report and later sends [FONT="Courier New"]target_handles[/FONT] an input packet with the exact SSNs for the player's Windows build already sitting at offsets [FONT="Courier New"]+0x68[/FONT] and [FONT="Courier New"]+0x6C[/FONT]!
+
+Next, [FONT="Courier New"]target_handles[/FONT] executes a far jump ([FONT="Courier New"]jmp fword[/FONT]) to selector [FONT="Courier New"]0x33[/FONT] (Heaven's Gate, shoutout to Slyaqot!), switching the CPU from 32-bit mode into 64-bit mode, and fires a direct 64-bit [FONT="Courier New"]syscall[/FONT]. Because MSVC's 32-bit inline assembler doesn't understand 64-bit instructions or [FONT="Courier New"]REX[/FONT] prefixes, I had to lay out the gate as raw bytes using [FONT="Courier New"]__asm _emit[/FONT], just like the original binary:
+
+[CODE]
+// modules/target_handles/internal/syscalls.cpp
+__asm _emit 0x48 __asm _emit 0x8B __asm _emit 0x4C __asm _emit 0x24 __asm _emit 0x08 /* mov rcx, [rsp+8] */   \
+__asm _emit 0x48 __asm _emit 0x8B __asm _emit 0x54 __asm _emit 0x24 __asm _emit 0x10 /* mov rdx, [rsp+10h] */ \
+__asm _emit 0x4C __asm _emit 0x8B __asm _emit 0x44 __asm _emit 0x24 __asm _emit 0x18 /* mov r8, [rsp+18h] */  \
+__asm _emit 0x4C __asm _emit 0x8B __asm _emit 0x4C __asm _emit 0x24 __asm _emit 0x20 /* mov r9, [rsp+20h] */  \
+__asm _emit 0x4C __asm _emit 0x8B __asm _emit 0xD1                                   /* mov r10, rcx */       \
+__asm _emit 0x0F __asm _emit 0x05                                                    /* syscall */            \
+__asm _emit 0x4C __asm _emit 0x8B __asm _emit 0x17                                   /* mov r10, [rdi] */     \
+__asm _emit 0x48 __asm _emit 0x33 __asm _emit 0xC9                                   /* xor rcx, rcx */       \
+__asm _emit 0x8B __asm _emit 0x0C __asm _emit 0x24                                   /* mov ecx, [rsp] */     \
+__asm _emit 0xFF __asm _emit 0x29                                                    /* jmp far [rcx] */
+[/CODE]
+
+[IMG]https://i.imgur.com/DQsWwmo.png[/IMG]
+
+Through this gate, the module opens the game process itself, queries the 64-bit [FONT="Courier New"]SystemHandleInformation[/FONT] table, finds its own handle to learn the 64-bit kernel [FONT="Courier New"]m_ulObject[/FONT] pointer, and then runs 10 passes catching every process whose handle entry points to that same kernel object.
+
+[B][SIZE="3"]2. Brute-forcing hidden PIDs in steps of 4 (system_handles)[/SIZE][/B]
+
+In [FONT="Courier New"]system_handles[/FONT] ([FONT="Courier New"]1da8fb5c[/FONT]), VAC checks for the age-old trick of unlinking a process from usermode lists:
+
+[LIST=1]
+[*]First, the module takes a normal Toolhelp snapshot and collects up to 500 visible PIDs.
+[*]Next, it queries [FONT="Courier New"]SystemHandleInformation[/FONT], builds a 64-bit bitmask of handle types for every process, and appends any PID that showed up in the handle table but was missing from the snapshot.
+[*]Finally, [FONT="Courier New"]ScanPidRange[/FONT] runs. Since Windows PIDs are always multiples of four, the function starts at the highest discovered PID and steps all the way down to zero by [FONT="Courier New"]unPid -= 4[/FONT], calling [FONT="Courier New"]OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)[/FONT] on every fourth number.
+[/LIST]
+
+If a process truly doesn't exist, the kernel returns [FONT="Courier New"]ERROR_INVALID_PARAMETER[/FONT]. If someone hid their process from [FONT="Courier New"]EnumProcesses[/FONT] or the snapshot, but the kernel answers [FONT="Courier New"]OpenProcess[/FONT] with success or even [FONT="Courier New"]ERROR_ACCESS_DENIED[/FONT], the process gets flagged immediately with [FONT="Courier New"]NotInSnapshot[/FONT].
+
+[B][SIZE="3"]3. On-the-fly relocation rollback and LZ4 (process_memory_map)[/SIZE][/B]
+
+If you want to compare a DLL loaded in memory against its original file on disk by hash, you can't just MD5 the [FONT="Courier New"].text[/FONT] section in memory because the Windows loader has already patched relocation fixups for the current ASLR base address.
+
+To solve this, [FONT="Courier New"]process_memory_map[/FONT], [FONT="Courier New"]driver_inventory[/FONT], and [FONT="Courier New"]image_scan[/FONT] share a streaming reader called [FONT="Courier New"]CPeReader[/FONT] with an 8 KB sliding window. It reads the image in 4 KB chunks, locates the [FONT="Courier New"].reloc[/FONT] table, and subtracts the load delta back to the default [FONT="Courier New"]ImageBase[/FONT] right inside the sliding window (even if a 4-byte relocation straddles the boundary between two 4 KB blocks, its tail is patched in the second half of the window and fed into the next MD5 iteration). Import and export tables are masked out along the way. As a result, a clean DLL in memory produces the exact same MD5 as the file on disk. And to cram the entire process memory map into a 4096-byte report, [FONT="Courier New"]process_memory_map[/FONT] compresses the tail of its output using embedded LZ4.
+
+[B][SIZE="3"]4. Patching .data and suicide via MEMORY[4] = 4 (timing_check)[/SIZE][/B]
+
+The [FONT="Courier New"]timing_check[/FONT] module ([FONT="Courier New"]de9615cb[/FONT]) looks like a fossil: it has no [FONT="Courier New"]BootstrapMain[/FONT], and its entire report is 32 bytes long. Sitting inside the [FONT="Courier New"].data[/FONT] section is a 6-byte stub [FONT="Courier New"]B8 99 99 99 99 C3[/FONT] ([FONT="Courier New"]mov eax, 0x99999999; ret[/FONT]). The worker reads ticks from [FONT="Courier New"]KUSER_SHARED_DATA[/FONT] ([FONT="Courier New"]0x7FFE0000[/FONT]), checks [FONT="Courier New"]PEB->BeingDebugged[/FONT], overwrites the immediate constant inside the stub with a value from the input packet, calls [FONT="Courier New"].data[/FONT] as a function pointer, and XORs the return value with a second tick sample (hilariously, the [FONT="Courier New"].data[/FONT] section in the original binary has normal [FONT="Courier New"]0xC0000040[/FONT] read-write flags without execute permissions, so with DEP enabled calling the stub should fold straight into SEH):
+
+[CODE]
+// modules/timing_check/entry.cpp
+	report.m_unMagic = k_unReportMagic;
+
+	report.m_unTimingCheck ^= SampleTickCount();
+	report.m_unBeingDebugged = NtCurrentTeb()->ProcessEnvironmentBlock->BeingDebugged;
+
+	s_Stub.m_unImmediate = input.m_unStubValue;
+	report.m_unTimingCheck ^= reinterpret_cast<PfnStub_t>( &s_Stub )();
+	report.m_unTimingCheck ^= SampleTickCount();
+	return 0;
+[/CODE]
+
+The dispatcher in this binary is even better. This module was compiled before Valve added the [FONT="Courier New"]VirtualAlloc[/FONT] guard-page sandbox to their SDK. Instead, the report buffer is allocated right on the stack between [FONT="Courier New"]0xAAAAAAAA[/FONT] and [FONT="Courier New"]0x55555555[/FONT] canaries. And if a canary gets corrupted, the dispatcher doesn't return an error code. It does this:
+
+[CODE]
+// Hex-Rays output: analysis/export/de9615cb/decompiled.c (sub_10003923)
+        *a4 = 4232;
+        if ( v27 != -1431655766 || v28 != -1431655766 || v29[1024] != 1431655765 || v29[1025] != 1431655765 )
+          MEMORY[4] = 4;
+        return 1;
+[/CODE]
+
+It literally writes [FONT="Courier New"]4[/FONT] to address [FONT="Courier New"]0x00000004[/FONT] to guarantee an Access Violation into [FONT="Courier New"]steamservice.dll[/FONT]'s SEH handler and ship an [FONT="Courier New"]EXCEPTION_RECORD[/FONT] back to the server!
+
+[B][SIZE="3"]5. Five-minute time machine in the ETW monitor (steamservice.dll)[/SIZE][/B]
+
+Inside the service itself, right next to the module loader, sits [FONT="Courier New"]CClientProcessMonitor[/FONT], which spins up a [FONT="Courier New"]Steam Event Tracing[/FONT] ETW session subscribed to the kernel [FONT="Courier New"]Microsoft-Windows-Kernel-Process[/FONT] provider.
+
+Why run it before a game even launches? Because the service keeps a ring buffer of every process start and exit across the entire system for the last 5 minutes ([FONT="Courier New"]3000000000[/FONT] 100-nanosecond ticks). When you launch a game and [FONT="Courier New"]RegisterProcess(unPid)[/FONT] is called, the service rewinds the tape 5 minutes back and feeds the entire accumulated history into the new game process context. The classic "run injector, close injector, start game a minute later" routine gets caught by this buffer right away.
+
+[B][SIZE="4"]Part 5: What is wrong with payload_executor (60e41c53)[/SIZE][/B]
+
+Standing apart from the other 14 modules is [FONT="Courier New"]60e41c53[/FONT] (ID [FONT="Courier New"]0x0236ED5F[/FONT], I named it [FONT="Courier New"]payload_executor[/FONT] myself). It doesn't scan the system at all. Instead, it has a tiny 50-line command dispatcher driven by [FONT="Courier New"]m_eFlags[/FONT] bits from the input packet, plus a 16 KB high-entropy [FONT="Courier New"].etext[/FONT] section ([FONT="Courier New"]CRC32 = 0xF9B311BC[/FONT]) baked into the PE image:
+
+[CODE]
+// modules/payload_executor/entry.cpp
+	u8 *pubData = nullptr;
+	if ( HasFlag( input.m_eFlags, EPayloadFlags::Allocate ) ) // 0x02
+	{
+		pubData =
+		    static_cast<u8 *>( pImports->VirtualAlloc( nullptr, input.m_cubAllocation, MEM_COMMIT, PAGE_READWRITE ) );
+		report.m_unAllocatedMemory = static_cast<u32>( reinterpret_cast<uptr>( pubData ) );
+		report.m_eFlags |= EPayloadFlags::Allocate;
+		report.m_cubData = input.m_cubAllocation;
+	}
+	if ( HasFlag( input.m_eFlags, EPayloadFlags::ExistingPointer ) ) // 0x04
+	{
+		pubData = reinterpret_cast<u8 *>( static_cast<uptr>( input.m_unDataPointer ) );
+		report.m_eFlags |= EPayloadFlags::ExistingPointer;
+	}
+	report.m_unBaseCrc32 = crypto::hash::Crc32_t::Of( k_rgubBase, sizeof( k_rgubBase ) );
+	if ( HasFlag( input.m_eFlags, EPayloadFlags::Decrypt ) ) // 0x08
+	{
+		// @note / sapdragon: capacity really is 0, so any non empty result ends in error 3 and the crc still runs
+		// over the required size. the error code then overwrites the bool
+		u32 cubPlain = 0, unError = 0;
+		report.m_unDecryptResult =
+		    DecryptPayload( input.m_rgubPackedBlob, input.m_cubPacked, pubData, &cubPlain, &unError );
+		report.m_cubData = cubPlain;
+		report.m_unDecryptedCrc32 = crypto::hash::Crc32_t::Of( pubData, cubPlain );
+		report.m_eFlags |= EPayloadFlags::Decrypt;
+		report.m_unDecryptResult = report.m_unDecryptStatus = unError;
+	}
+	if ( HasFlag( input.m_eFlags, EPayloadFlags::MakeExecutable ) ) // 0x10
+	{
+		DWORD unOldProtect = 0;
+		pImports->VirtualProtect( pubData, input.m_cubAllocation, PAGE_EXECUTE_READWRITE, &unOldProtect );
+		report.m_eFlags |= EPayloadFlags::MakeExecutable;
+	}
+	if ( HasFlag( input.m_eFlags, EPayloadFlags::Call ) ) // 0x20
+	{
+		using Entry_t = void( __cdecl * )( ModuleSession_t *, u32 *, Report_t * );
+		reinterpret_cast<Entry_t>( pubData + input.m_ibEntry )( g_pSession, &input.m_unDataPointer, &report );
+		report.m_eFlags |= EPayloadFlags::Call;
+	}
+	if ( HasFlag( input.m_eFlags, EPayloadFlags::Free ) ) // 0x40
+	{
+		// @note / sapdragon: valve really passes MEM_FREE here, not MEM_RELEASE. don't fix it
+		::VirtualFree( pubData, input.m_cubAllocation, MEM_FREE );
+		report.m_eFlags |= EPayloadFlags::Free;
+	}
+[/CODE]
+
+At first glance, this looks like a remote shellcode runner that hands [FONT="Courier New"]ModuleSession_t[/FONT] (with OS paths, PID, OS version, and the [FONT="Courier New"]ntdll[/FONT] handle) to [FONT="Courier New"]Call[/FONT] ([FONT="Courier New"]0x20[/FONT]). Look closer, and it turns into pure comedy:
+
+[LIST=1]
+[*]In the real captured packet, [FONT="Courier New"]m_eFlags == 0[/FONT]. The module arrived on the client, computed [FONT="Courier New"]CRC32[/FONT] over its own [FONT="Courier New"].etext[/FONT] section, wrote it to the report, and unloaded.
+[*]The [FONT="Courier New"]Decrypt[/FONT] ([FONT="Courier New"]0x08[/FONT]) branch is broken beyond repair. The Valve developer initialized [FONT="Courier New"]cubPlain = 0[/FONT] and passed it to [FONT="Courier New"]DecryptPayload[/FONT] as the output buffer capacity! The unpacker sees zero capacity, says "buffer too small, here is how many bytes I need", returns error [FONT="Courier New"]3[/FONT], and writes nothing to [FONT="Courier New"]pubData[/FONT]. Then the outer code casually hashes [FONT="Courier New"]pubData[/FONT] over [FONT="Courier New"]cubPlain[/FONT] bytes with [FONT="Courier New"]CRC32[/FONT] and overwrites the boolean result with the error code.
+[*]Better yet, in the [FONT="Courier New"]Free[/FONT] ([FONT="Courier New"]0x40[/FONT]) branch, the call to [FONT="Courier New"]VirtualFree[/FONT] pushes [FONT="Courier New"]0x10000[/FONT] ([FONT="Courier New"]MEM_FREE[/FONT], a memory state flag) instead of [FONT="Courier New"]MEM_RELEASE[/FONT] ([FONT="Courier New"]0x8000[/FONT]), so the allocated memory can't even be freed.
+[/LIST]
+
+[IMG]https://i.imgur.com/F3XxVD1.png[/IMG]
+
+In short, someone at Valve whipped up a payload loader, never once stepped through the decrypt or free branches in a debugger, signed it with the production RSA key, and shipped it in "hash [FONT="Courier New"].etext[/FONT] and exit" mode. And the rest of the anti-cheat codebase is full of gems like this.
+
+[B][SIZE="4"]Part 6: Valve bugs (// valve bug, keep it) and easter eggs[/SIZE][/B]
+
+When you rewrite binaries for byte-for-byte report parity, you are not allowed to fix the original author's bugs, or your output will drift. That is how the [FONT="Courier New"]// valve bug, keep it[/FONT] comment was born in the codebase. Here are the best blunders from Valve's code:
+
+[B][SIZE="3"]1. Seeding a hash with a variable's address and passing 520 into wchar_t[260] (BootstrapMain)[/SIZE][/B]
+
+In [FONT="Courier New"]GetSystemDirectoryW[/FONT], the code passes the buffer size in bytes ([FONT="Courier New"]520[/FONT]) instead of [FONT="Courier New"]wchar_t[/FONT] characters ([FONT="Courier New"]260[/FONT]). A few lines below, [FONT="Courier New"]UpdateIntegrityHash[/FONT] puts an extra [FONT="Courier New"]&[/FONT] in front of [FONT="Courier New"]g_unIntegrityHash[/FONT], seeding the import table hash with the address of the global variable instead of its current value:
+
+[CODE]
+// sdk/src/bootstrap/bootstrap.cpp
+	return g_pImports->GetSystemDirectoryW( pSession->m_wszSystemDirectory, 520 ) &&
+	       g_pImports->GetWindowsDirectoryW( pSession->m_wszWindowsDirectory, 520 );
+}
+
+void UpdateIntegrityHash() noexcept
+{
+	// @note / sapdragon: seed is the address of the hash, not its value. valve bug, keep it
+	const u32 unSeed = static_cast<u32>( reinterpret_cast<uptr>( &g_unIntegrityHash ) );
+	g_unIntegrityHash =
+	    crypto::hash::Hash488781ED_t::Of( reinterpret_cast<const u8 *>( &s_Imports ), sizeof( s_Imports ), unSeed );
+}
+[/CODE]
+
+[IMG]https://i.imgur.com/VXBk2UO.png[/IMG]
+
+[B][SIZE="3"]2. Comparing an NTSTATUS against a Win32 error code (target_handles)[/SIZE][/B]
+
+After firing a raw [FONT="Courier New"]NtOpenProcess[/FONT] syscall, the code checks for access denied so it can fall back from access mask [FONT="Courier New"]0x1000[/FONT] to [FONT="Courier New"]0x400[/FONT]. Except a raw syscall returns an [FONT="Courier New"]NTSTATUS[/FONT] ([FONT="Courier New"]0xC0000022[/FONT]), and the author compared it against Win32 [FONT="Courier New"]ERROR_ACCESS_DENIED[/FONT] ([FONT="Courier New"]5[/FONT]), turning the fallback into dead code:
+
+[CODE]
+// modules/target_handles/internal/scan.cpp
+		// @note / sapdragon: compares a win32 code against an ntstatus, real access denied is 0xC0000022 and never takes this fallback
+		if ( eStatus != static_cast<EScanStatus>( ERROR_ACCESS_DENIED ) )
+			return eStatus;
+[/CODE]
+
+[B][SIZE="3"]3. The rest of the zoo in one list[/SIZE][/B]
+
+[LIST]
+[*]In [FONT="Courier New"]system_handles[/FONT], if [FONT="Courier New"]CreateToolhelp32Snapshot[/FONT] fails, the helper returns [FONT="Courier New"]60[/FONT] (its error code!) instead of [FONT="Courier New"]0[/FONT], forcing the caller loop to read 60 empty slots. In the same module, when a machine has [FONT="Courier New"]> 500[/FONT] processes, the PID array overflows into the adjacent [FONT="Courier New"]m_rgunParentPids[/FONT] array, and the handle mask reader walks past the context struct on the stack and packs stack return addresses into the report.
+[*]In [FONT="Courier New"]steamservice.dll[/FONT], the [FONT="Courier New"]SuspendProcess[/FONT] helper doesn't call [FONT="Courier New"]NtSuspendProcess[/FONT]. It calls [FONT="Courier New"]DebugActiveProcess(unPid)[/FONT] without a debug loop, attaching to the target process as a system debugger.
+[*]In the second worker of [FONT="Courier New"]driver_inventory[/FONT], three string hash tables [FONT="Courier New"]rgUnusedTables[3][/FONT] are constructed, never touched once, and carefully destroyed at the end. Meanwhile, handles ([FONT="Courier New"]\Driver[/FONT], BCD registry keys, the [FONT="Courier New"]steam.exe[/FONT] process handle, and its token) leak in every second module.
+[/LIST]
+
+[B][SIZE="3"]4. The 867-5309 easter egg and __LINE__ in reports[/SIZE][/B]
+
+[LIST]
+[*]In [FONT="Courier New"]process_file_identity[/FONT], the error fields are initialized to [FONT="Courier New"]8675309[/FONT] (the phone number from the chorus of Tommy Tutone's 80s hit [I]"867-5309/Jenny"[/I]).
+[*]In [FONT="Courier New"]shared_section[/FONT], instead of error enum values, [FONT="Courier New"]m_eFailureLine[/FONT] receives [FONT="Courier New"]390[/FONT], [FONT="Courier New"]400[/FONT], [FONT="Courier New"]410[/FONT], [FONT="Courier New"]440[/FONT], [FONT="Courier New"]466[/FONT], [FONT="Courier New"]483[/FONT]. The developer simply returned the [FONT="Courier New"]__LINE__[/FONT] macro from their [FONT="Courier New"].cpp[/FONT] file.
+[/LIST]
+
+[IMG]https://i.imgur.com/0r7apiF.png[/IMG]
+
+[B][SIZE="4"]Part 7: Verifying that the rebuild doesn't lie by a single bit[/SIZE][/B]
+
+Rewriting 15 modules by eye is easy, but without strict tests it quickly turns into "well, the decompiler output looks similar". One wrong struct alignment or signedness mismatch and the real report drifts apart.
+
+So I verified every module in two stages:
+
+[LIST=1]
+[*]Live parity ([FONT="Courier New"]run_all.py[/FONT] and [FONT="Courier New"]dispatch_parity.exe[/FONT]). On a live Windows box, [FONT="Courier New"]KUSER_SHARED_DATA[/FONT] ticks and open handle numbers inevitably change between two calls. To separate OS noise from my own bugs, the runner first executes Valve's original DLL twice in a row against itself, marks the changing bytes as OS noise, and then runs the rebuild requiring zero diffs ([FONT="Courier New"]real_diff_bytes = 0[/FONT]) across all remaining bytes.
+[*]Hijacking [FONT="Courier New"]s_Imports[/FONT] and thousands of synthetic worlds. On a normal machine you can't easily trigger a 500-process overflow or feed corrupted PE headers from disk. So I wrote test runners that load Valve's original DLL, let it finish [FONT="Courier New"]BootstrapMain[/FONT], and then overwrite its global [FONT="Courier New"]s_Imports[/FONT] table with pointers to deterministic stubs:
+[LIST]
+[*]For [FONT="Courier New"]system_handles[/FONT], the generator builds 2000 random synthetic OS snapshots and compares the original binary against the rebuild on every single one. That is how I caught the out-of-bounds stack read past the 500th process and got all 4096 report bytes matching with zero noise.
+[*]For [FONT="Courier New"]driver_inventory[/FONT], both binaries were fed 1500 fuzzed, malformed PE files, comparing not just the final report but the full sequence of Win32 API calls and arguments.
+[*]For [FONT="Courier New"]payload_executor[/FONT], a dedicated runner checks 190 test cases across the worker and the RSA unpacker.
+[/LIST]
+[/LIST]
+
+[IMG]https://i.imgur.com/naJXDXu.png[/IMG]
+
+[I](On the screenshot, of course, by Murphy's law some background process blinked right during the live snapshot and triggered [FONT="Courier New"]failed=1[/FONT], and I was too lazy to retake it, so take my word for it).[/I]
+
+[B][SIZE="4"]Part 8: "VAC detects nothing" (it actually just dumps you into red Trust Factor)[/SIZE][/B]
+
+For years, forum posts complained that VAC is useless, blind, and bypassed by any kid with a manual mapper in two clicks. When you look at all 15 modules side by side, it becomes obvious that people confused "I didn't get banned immediately" with "the anti-cheat saw nothing".
+
+Classic VAC collected pretty much everything it could reach from usermode:
+
+[LIST]
+[*]Manually mapped a cheat outside [FONT="Courier New"]PEB->Ldr[/FONT]? [FONT="Courier New"]process_memory_map[/FONT] walks the entire virtual address space, flags private executable pages ([FONT="Courier New"]MEM_PRIVATE[/FONT] with [FONT="Courier New"]PAGE_EXECUTE_*[/FONT]), and [FONT="Courier New"]image_scan_threads[/FONT] dumps the start addresses of all threads pointing outside loaded modules.
+[*]Opened a handle to the game from an external process? [FONT="Courier New"]target_handles[/FONT] jumps into x64 through Heaven's Gate and catches your handle via direct syscalls, while [FONT="Courier New"]system_handles[/FONT] brute-forces hidden PIDs in steps of 4.
+[*]Ran a loader, injected, and closed it a minute before launching the game? The 5-minute ETW ring buffer in [FONT="Courier New"]steamservice.dll[/FONT] already recorded your [FONT="Courier New"].exe[/FONT] path, its PID, and its lifetime.
+[*]Loaded a sketchy driver or enabled [FONT="Courier New"]testsigning[/FONT]? Say hello to [FONT="Courier New"]boot_config[/FONT], [FONT="Courier New"]driver_inventory[/FONT], and [FONT="Courier New"]service_lookup[/FONT], which cross-check the registry against [FONT="Courier New"]\Driver[/FONT] kernel objects and pull normalized file hashes by NTFS File ID.
+[/LIST]
+
+If Valve handed out instant hard bans for every suspicious memory region or stray thread, they would have banned half of Steam on the first night. During the CS:GO era they did something smarter and fed all of this telemetry straight into Trust Factor. You inject a cheat, pat yourself on the back for bypassing VAC because no ban popped up, and meanwhile the server quietly tallies the flags from your reports, tanks your trust score to rock bottom, and ships you off to play in a separate pit with other rage cheaters.
+
+[IMG]https://i.imgur.com/92ccM5R.jpeg[/IMG]
+
+Why did almost this entire 32-bit module pack retire once the Steam client moved to x64? Sure, the external 32-bit [FONT="Courier New"]steamservice[/FONT] still spins up over IPC from time to time and runs a single leftover HWID module. But in-proc inside 64-bit [FONT="Courier New"]steam.exe[/FONT], the 32-bit [FONT="Courier New"]LoadModuleHiddenInternal[/FONT] loader and the 4-byte [FONT="Courier New"]this[/FONT] pointer inside [FONT="Courier New"]VacProcessMonitor::CProvider[/FONT] no longer work. More importantly, poking at 64-bit Source 2 game processes from 32-bit scanners with truncated pointers and WoW64 workarounds simply stopped making sense.
+
+[B][SIZE="4"]Conclusion[/SIZE][/B]
+
+Today we looked at how the dead 32-bit VAC mapped modules outside [FONT="Courier New"]PEB->Ldr[/FONT], how it jumped into x64 through Heaven's Gate, and how Valve's own developers shot themselves in the foot in every second worker. Best of all, the entire collection is now rebuilt in clean, working C++20 that matches the original binaries down to the last bit.
+
+That's all from me, subscribe to the shitpost blog... Keep poking at binaries, keep experimenting, and maybe one day you won't mix up [FONT="Courier New"]seed[/FONT] with [FONT="Courier New"]&seed[/FONT].
+
+[LIST]
+[*]Blog: [URL="https://t.me/somethinchannel"]https://t.me/somethinchannel[/URL]
+[*]Crooked, raw, unappetizing implementation on GitHub: [URL="https://github.com/sapdragon/vac"]sapdragon/vac[/URL]
+[/LIST]
